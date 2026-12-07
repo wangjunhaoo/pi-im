@@ -4,6 +4,7 @@ import {
   type FileOfferPayload,
   MAX_STORE_MESSAGES,
   type PeerInfo,
+  type RecallItemRef,
   TYPING_TTL_MS,
 } from "../net/protocol.js";
 
@@ -341,6 +342,52 @@ export class EphemeralImStore {
       }
     }
     return undefined;
+  }
+
+  /** 从最新向旧收集本人发出的最近 count 条消息或文件引用 */
+  collectRecentSelfItems(count: number): RecallItemRef[] {
+    const limit = Math.max(1, Math.min(20, Math.floor(count)));
+    const result: RecallItemRef[] = [];
+    for (let i = this._items.length - 1; i >= 0 && result.length < limit; i--) {
+      const item = this._items[i];
+      if (!item) continue;
+      if (item.kind === "chat" && item.isSelf) {
+        result.push({ kind: "chat", id: item.id });
+      } else if (item.kind === "file" && item.isSelf) {
+        result.push({ kind: "file", id: item.offer.transferId });
+      }
+    }
+    return result;
+  }
+
+  /** 物理抹除被撤回的消息与文件条目（零痕迹蒸发） */
+  removeRecalledItems(targets: readonly RecallItemRef[]): number {
+    if (targets.length === 0) return 0;
+    const chatIds = new Set<string>();
+    const fileIds = new Set<string>();
+    for (const ref of targets) {
+      if (ref.kind === "chat") chatIds.add(ref.id);
+      else if (ref.kind === "file") fileIds.add(ref.id);
+    }
+
+    const beforeLen = this._items.length;
+    this._items = this._items.filter((item) => {
+      if (item.kind === "chat") return !chatIds.has(item.id);
+      if (item.kind === "file") return !fileIds.has(item.offer.transferId);
+      return true;
+    });
+
+    const removed = beforeLen - this._items.length;
+    if (removed > 0) {
+      const hasAnyPeerContent = this._items.some(
+        (it) => (it.kind === "chat" || it.kind === "file") && !it.isSelf,
+      );
+      if (!hasAnyPeerContent) {
+        this._hasUnreadInStealth = false;
+      }
+      this.emit();
+    }
+    return removed;
   }
 
   setPeerTyping(nick: string, active: boolean): void {

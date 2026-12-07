@@ -29,6 +29,7 @@ import {
   MAX_FILE_BYTES,
   PROTOCOL_VERSION,
   type PeerInfo,
+  type RecallItemRef,
   type SecurePacket,
   type WireFrame,
   encodeWireFrame,
@@ -54,6 +55,7 @@ export interface RoomClientEvents {
   onFileProgress?: (transferId: string, receivedChunks: number, totalChunks: number) => void;
   onFileSaved?: (transferId: string, savedPath: string, fileSize: number) => void;
   onFileError?: (transferId: string, reason: string) => void;
+  onRecalled?: (targets: RecallItemRef[]) => void;
   onError?: (code: string, message: string) => void;
   onDisconnect?: (reason: string) => void;
 }
@@ -338,6 +340,17 @@ export class RoomClient {
     });
   }
 
+  recallItems(targets: RecallItemRef[]): void {
+    if (!this._connected) {
+      throw new Error("Not connected to any room");
+    }
+    if (targets.length === 0) return;
+    this.sendRawPacket({
+      type: "RECALL_REQ",
+      targets,
+    });
+  }
+
   /**
    * 发起局域网加密文件分享（预计算 SHA-256 摘要，等待对端 /accept 后流式切片直传）
    */
@@ -494,6 +507,23 @@ export class RoomClient {
 
       case "FILE_ABORT": {
         this.abortIncomingFile(packet.transferId, packet.reason);
+        break;
+      }
+
+      case "RECALL_SYNC": {
+        for (const ref of packet.targets) {
+          if (ref.kind === "file") {
+            this.incomingOffers.delete(ref.id);
+            this.outgoingFiles.delete(ref.id);
+            if (this.activeDownloads.has(ref.id)) {
+              const dl = this.activeDownloads.get(ref.id)!;
+              this.activeDownloads.delete(ref.id);
+              dl.stream.destroy();
+              safeUnlink(dl.tempPath);
+            }
+          }
+        }
+        this.events.onRecalled?.(packet.targets);
         break;
       }
 

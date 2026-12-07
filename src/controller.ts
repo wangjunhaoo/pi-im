@@ -163,6 +163,19 @@ export class ImController {
     return offer;
   }
 
+  /** 撤回本人最近发出的 count 条消息或文件（全员内存无痕抹除） */
+  recallRecent(count = 1): number {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    const targets = this.store.collectRecentSelfItems(count);
+    if (targets.length === 0) {
+      return 0;
+    }
+    this.client.recallItems(targets);
+    return targets.length;
+  }
+
   notifyLocalKeystroke(currentEditorText: string): void {
     if (!this.client?.connected) return;
     const isChatting =
@@ -247,6 +260,9 @@ export class ImController {
             status: "error",
             progressText: reason,
           });
+        },
+        onRecalled: (targets) => {
+          this.store.removeRecalledItems(targets);
         },
         onError: (_code, message) => {
           this.store.addSystemNotice(message, "error");

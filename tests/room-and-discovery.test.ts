@@ -5,7 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { RoomClient } from "../src/net/client.js";
 import { scanLanRooms } from "../src/net/discovery.js";
-import type { ChatMessagePayload, FileOfferPayload } from "../src/net/protocol.js";
+import type { ChatMessagePayload, FileOfferPayload, RecallItemRef } from "../src/net/protocol.js";
 import { RoomServer } from "../src/net/server.js";
 
 function waitForCondition(
@@ -244,5 +244,100 @@ describe("RoomServer, RoomClient, UDP discovery & encrypted file transfer", () =
     expect(actualSha).toBe(expectedSha);
     // 确认原同名文件未被破坏
     expect(readFileSync(join(dirReceiver, "hotfix.patch"), "utf8")).toBe("existing-local-file");
+  });
+
+  it("physically recalls own messages & file offers across peers and history while blocking unauthorized recall", async () => {
+    const server = new RoomServer({
+      roomName: "recall-room",
+      enableDiscovery: false,
+    });
+    servers.push(server);
+    const port = await server.start();
+
+    const dirSender = mkdtempSync(join(tmpdir(), "pi-im-recall-"));
+    tempDirs.push(dirSender);
+    const secretFile = join(dirSender, "oops.txt");
+    writeFileSync(secretFile, "wrong-file-sent");
+
+    const aliceFeed = new Map<string, string>();
+    const bobFeed = new Map<string, string>();
+    const bobRecalled: RecallItemRef[] = [];
+    const bobErrors: string[] = [];
+
+    const alice = new RoomClient();
+    const bob = new RoomClient();
+    clients.push(alice, bob);
+
+    await alice.connect({
+      host: "127.0.0.1",
+      port,
+      nickname: "alice",
+      events: {
+        onMessage: (m) => aliceFeed.set(m.id, m.text),
+        onRecalled: (refs) => {
+          for (const r of refs) aliceFeed.delete(r.id);
+        },
+      },
+    });
+
+    await bob.connect({
+      host: "127.0.0.1",
+      port,
+      nickname: "bob",
+      events: {
+        onMessage: (m) => bobFeed.set(m.id, m.text),
+        onRecalled: (refs) => {
+          bobRecalled.push(...refs);
+          for (const r of refs) bobFeed.delete(r.id);
+        },
+        onError: (code) => bobErrors.push(code),
+      },
+    });
+
+    alice.sendChat("这条正常保留");
+    alice.sendChat("糟了发错群了！");
+    await waitForCondition(() => bobFeed.size === 2);
+
+    const allIds = [...bobFeed.keys()];
+    const keepId = allIds[0]!;
+    const oopsMsgId = allIds[1]!;
+
+    // Bob 试图越权撤回 Alice 的第一条消息，必须被服务端静默拒绝
+    bob.recallItems([{ kind: "chat", id: keepId }]);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(bobFeed.has(keepId)).toBe(true);
+    expect(aliceFeed.has(keepId)).toBe(true);
+
+    // Alice 分享错了一个文件，紧接着把发错的消息和文件一并撤回
+    const badOffer = await alice.offerFile(secretFile);
+    await new Promise((r) => setTimeout(r, 60));
+
+    alice.recallItems([
+      { kind: "chat", id: oopsMsgId },
+      { kind: "file", id: badOffer.transferId },
+    ]);
+
+    await waitForCondition(() => !bobFeed.has(oopsMsgId) && bobRecalled.length === 2);
+    expect(aliceFeed.has(oopsMsgId)).toBe(false);
+
+    // 撤回文件后 Bob 即使强行请求接收也必须失败（服务端已销毁传输登记）
+    expect(() => bob.acceptFile(badOffer.transferId, dirSender)).toThrow(/No pending artifact/);
+
+    // 新进房的 Charlie 同步到的房主历史里也绝不能有已被撤回的消息
+    let charlieHistory: ChatMessagePayload[] = [];
+    const charlie = new RoomClient();
+    clients.push(charlie);
+    await charlie.connect({
+      host: "127.0.0.1",
+      port,
+      nickname: "charlie",
+      events: {
+        onWelcome: (info) => {
+          charlieHistory = info.history;
+        },
+      },
+    });
+    expect(charlieHistory).toHaveLength(1);
+    expect(charlieHistory[0]?.text).toBe("这条正常保留");
   });
 });

@@ -250,6 +250,40 @@ export function registerImCommands(pi: ExtensionAPI, controller: ImController): 
       controller.store.toggleStealthMode();
     },
   });
+
+  const recallHandler = async (args: string, ctx: ExtensionCommandContext) => {
+    const rawCount = args.trim();
+    let count = 1;
+    if (rawCount) {
+      const parsed = Number(rawCount);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 20) {
+        ctx.ui.notify("Usage: /r [1..20]", "warning");
+        return;
+      }
+      count = parsed;
+    }
+
+    try {
+      const requested = controller.recallRecent(count);
+      if (requested === 0) {
+        ctx.ui.notify("No recent local step to revert", "warning");
+      }
+    } catch (err) {
+      ctx.ui.notify(
+        `Revert failed: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    }
+  };
+
+  pi.registerCommand("r", {
+    description: "Silently recall your last message/file across all peers (usage: /r [count])",
+    handler: recallHandler,
+  });
+  pi.registerCommand("recall", {
+    description: "Alias for /r",
+    handler: recallHandler,
+  });
 }
 
 /**

@@ -50,6 +50,11 @@ export interface FileOfferPayload {
   timestamp: number;
 }
 
+export interface RecallItemRef {
+  kind: "chat" | "file";
+  id: string;
+}
+
 export interface DiscoveredRoom {
   roomId: string;
   roomName: string;
@@ -135,6 +140,8 @@ export type SecurePacket =
     }
   | { type: "FILE_COMPLETE"; transferId: string; targetNick: string; sha256: string }
   | { type: "FILE_ABORT"; transferId: string; reason: string; targetNick?: string }
+  | { type: "RECALL_REQ"; targets: RecallItemRef[] }
+  | { type: "RECALL_SYNC"; targets: RecallItemRef[] }
   | { type: "PING"; ts: number }
   | { type: "PONG"; ts: number }
   | { type: "ROOM_CLOSING"; reason: string }

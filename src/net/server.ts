@@ -20,6 +20,7 @@ import {
   MAX_HISTORY_MESSAGES,
   PROTOCOL_VERSION,
   type PeerInfo,
+  type RecallItemRef,
   type SecurePacket,
   type WireFrame,
   encodeWireFrame,
@@ -55,6 +56,15 @@ interface ActiveTransferMeta {
   createdAt: number;
 }
 
+interface OwnershipMeta {
+  ownerId: string;
+  kind: "chat" | "file";
+  toNick?: string;
+}
+
+const MAX_OWNERSHIP_ENTRIES = 1000;
+const MAX_RECALL_BATCH = 20;
+
 /**
  * 房主权威中转服务端：
  * - X25519 + scrypt(PIN) + AES-256-GCM 握手认证
@@ -80,6 +90,7 @@ export class RoomServer {
   private readonly peers = new Map<string, ConnectedPeer>();
   private readonly history: ChatMessagePayload[] = [];
   private readonly transfers = new Map<string, ActiveTransferMeta>();
+  private readonly ownership = new Map<string, OwnershipMeta>();
 
   constructor(options: RoomServerOptions) {
     this.roomId = randomBytes(8).toString("hex");
@@ -386,6 +397,11 @@ export class RoomServer {
             timestamp: Date.now(),
           };
           // 私聊绝不写入群聊环形历史，仅精确投递收发双方
+          this.recordOwnership(dmPayload.id, {
+            ownerId: sender.id,
+            kind: "chat",
+            toNick: target.nickname,
+          });
           this.sendToPeer(target, { type: "CHAT_MSG", message: dmPayload });
           if (target.id !== sender.id) {
             this.sendToPeer(sender, { type: "CHAT_MSG", message: dmPayload });
@@ -401,6 +417,10 @@ export class RoomServer {
           text,
           timestamp: Date.now(),
         };
+        this.recordOwnership(msgPayload.id, {
+          ownerId: sender.id,
+          kind: "chat",
+        });
         this.history.push(msgPayload);
         if (this.history.length > MAX_HISTORY_MESSAGES) {
           this.history.shift();
@@ -451,6 +471,11 @@ export class RoomServer {
           senderNick: sender.nickname,
           toNick: safeOffer.toNick,
           createdAt: Date.now(),
+        });
+        this.recordOwnership(safeOffer.transferId, {
+          ownerId: sender.id,
+          kind: "file",
+          toNick: safeOffer.toNick,
         });
         // 清理超过 30 分钟的陈旧传输元数据
         this.pruneOldTransfers();
@@ -515,8 +540,68 @@ export class RoomServer {
         break;
       }
 
+      case "RECALL_REQ": {
+        if (!Array.isArray(packet.targets) || packet.targets.length === 0) return;
+        const broadcastTargets: RecallItemRef[] = [];
+        const directTargetsByNick = new Map<string, RecallItemRef[]>();
+
+        for (const ref of packet.targets.slice(0, MAX_RECALL_BATCH)) {
+          if (!ref || (ref.kind !== "chat" && ref.kind !== "file") || typeof ref.id !== "string") {
+            continue;
+          }
+          const key = `${ref.kind}:${ref.id}`;
+          const meta = this.ownership.get(key);
+          // 严格权限校验：仅允许消息/文件原发送者本人撤回
+          if (!meta || meta.ownerId !== sender.id) {
+            continue;
+          }
+          this.ownership.delete(key);
+
+          if (ref.kind === "chat") {
+            const idx = this.history.findIndex((m) => m.id === ref.id);
+            if (idx !== -1) {
+              this.history.splice(idx, 1);
+            }
+          } else {
+            this.transfers.delete(ref.id);
+          }
+
+          if (meta.toNick) {
+            const list = directTargetsByNick.get(meta.toNick) ?? [];
+            list.push(ref);
+            directTargetsByNick.set(meta.toNick, list);
+          } else {
+            broadcastTargets.push(ref);
+          }
+        }
+
+        if (broadcastTargets.length > 0) {
+          this.broadcastPacket({ type: "RECALL_SYNC", targets: broadcastTargets });
+        }
+
+        for (const [toNick, refs] of directTargetsByNick) {
+          const targetPeer = this.findPeerByNick(toNick);
+          if (targetPeer && targetPeer.id !== sender.id) {
+            this.sendToPeer(targetPeer, { type: "RECALL_SYNC", targets: refs });
+          }
+          this.sendToPeer(sender, { type: "RECALL_SYNC", targets: refs });
+        }
+        break;
+      }
+
       default:
         break;
+    }
+  }
+
+  private recordOwnership(id: string, meta: OwnershipMeta): void {
+    const key = `${meta.kind}:${id}`;
+    this.ownership.set(key, meta);
+    if (this.ownership.size > MAX_OWNERSHIP_ENTRIES) {
+      const oldestKey = this.ownership.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.ownership.delete(oldestKey);
+      }
     }
   }
 
@@ -618,6 +703,7 @@ export class RoomServer {
     this.peers.clear();
     this.history.length = 0;
     this.transfers.clear();
+    this.ownership.clear();
 
     if (this.server) {
       const srv = this.server;
