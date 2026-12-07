@@ -1,0 +1,38 @@
+{
+  "name": "pi-im",
+  "version": "1.0.0",
+  "description": "Stealth LAN encrypted IM extension for pi coding agent with Claude Code style tool-stream camouflage",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "lan-im",
+    "tui"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wangjunhaoo/pi-im.git"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "node ./scripts/typecheck.mjs",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+downloads/
+.tsconfig.typecheck.json
+*.log
+.DS_Store

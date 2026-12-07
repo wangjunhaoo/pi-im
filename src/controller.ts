@@ -1,0 +1,263 @@
+import { networkInterfaces, userInfo } from "node:os";
+import { resolve } from "node:path";
+import { RoomClient } from "./net/client.js";
+import { scanLanRooms } from "./net/discovery.js";
+import { type DiscoveredRoom, type FileOfferPayload, sanitizeNickname } from "./net/protocol.js";
+import { RoomServer } from "./net/server.js";
+import { EphemeralImStore } from "./state/store.js";
+
+function resolveDefaultNickname(): string {
+  try {
+    return sanitizeNickname(userInfo().username);
+  } catch {
+    return "worker";
+  }
+}
+
+export function getPrimaryLanIp(): string {
+  const nets = networkInterfaces();
+  for (const list of Object.values(nets)) {
+    if (!list) continue;
+    for (const iface of list) {
+      if (iface.family === "IPv4" && !iface.internal) {
+        return iface.address;
+      }
+    }
+  }
+  return "127.0.0.1";
+}
+
+/**
+ * 房间与聊天生命周期总控器：
+ * 封装对称的 Host（内置 RoomServer + 本地自连 RoomClient）与 Join 流程。
+ */
+export class ImController {
+  readonly store = new EphemeralImStore();
+
+  private server: RoomServer | null = null;
+  private client: RoomClient | null = null;
+  private preferredNick: string = resolveDefaultNickname();
+  private lastTypingSentAt = 0;
+
+  get nickname(): string {
+    return this.client?.nickname || this.preferredNick;
+  }
+
+  async hostRoom(options: {
+    roomName: string;
+    pin?: string;
+    port?: number;
+    discoveryPort?: number;
+  }): Promise<{ port: number; lanIp: string; roomName: string }> {
+    await this.leaveRoom(true);
+
+    const srv = new RoomServer({
+      roomName: options.roomName,
+      port: options.port ?? 0,
+      pin: options.pin,
+      enableDiscovery: true,
+      discoveryPort: options.discoveryPort,
+    });
+
+    const port = await srv.start();
+    this.server = srv;
+    const lanIp = getPrimaryLanIp();
+
+    try {
+      await this.connectClientInternal({
+        host: "127.0.0.1",
+        port,
+        pin: options.pin,
+        isHosting: true,
+        displayEndpoint: `${lanIp}:${port}`,
+      });
+    } catch (err) {
+      await srv.stop();
+      this.server = null;
+      throw err;
+    }
+
+    this.store.addSystemNotice(
+      `Hosting "${srv.roomName}" on ${lanIp}:${port}${srv.requiresPin ? " [PIN protected]" : " [open LAN]"}`,
+      "info",
+    );
+
+    return { port, lanIp, roomName: srv.roomName };
+  }
+
+  async joinRoom(options: {
+    host: string;
+    port: number;
+    pin?: string;
+  }): Promise<void> {
+    await this.leaveRoom(true);
+    await this.connectClientInternal({
+      host: options.host,
+      port: options.port,
+      pin: options.pin,
+      isHosting: false,
+      displayEndpoint: `${options.host}:${options.port}`,
+    });
+  }
+
+  async discoverRooms(timeoutMs?: number): Promise<DiscoveredRoom[]> {
+    return scanLanRooms({ timeoutMs });
+  }
+
+  async leaveRoom(silent = false): Promise<void> {
+    if (this.client) {
+      this.client.disconnect();
+      this.client = null;
+    }
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await srv.stop();
+    }
+    if (silent) {
+      this.store.setDisconnected();
+    } else {
+      this.store.wipeAllMemory();
+    }
+  }
+
+  sendChat(text: string, toNick?: string): void {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    this.lastTypingSentAt = 0;
+    this.client.sendChat(text, toNick);
+  }
+
+  changeNickname(newNick: string): string {
+    const clean = sanitizeNickname(newNick);
+    this.preferredNick = clean;
+    if (this.client?.connected) {
+      this.client.changeNickname(clean);
+    }
+    return clean;
+  }
+
+  async shareFile(cwd: string, rawPath: string, toNick?: string): Promise<FileOfferPayload> {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    const cleanPath = rawPath.startsWith("@") ? rawPath.slice(1) : rawPath;
+    const fullPath = resolve(cwd, cleanPath);
+    return this.client.offerFile(fullPath, toNick);
+  }
+
+  acceptFile(cwd: string, transferId?: string): FileOfferPayload {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    const resolvedId = transferId?.trim() || this.store.getLatestPendingTransferId();
+    if (!resolvedId) {
+      throw new Error("No pending incoming artifacts to accept");
+    }
+    const offer = this.client.acceptFile(resolvedId, resolve(cwd, "downloads"));
+    this.store.updateFileStatus(resolvedId, {
+      status: "downloading",
+      progressText: `0/${offer.totalChunks}`,
+    });
+    return offer;
+  }
+
+  notifyLocalKeystroke(currentEditorText: string): void {
+    if (!this.client?.connected) return;
+    const isChatting =
+      this.store.inputMode === "im" ||
+      currentEditorText.startsWith(";") ||
+      currentEditorText.startsWith("@");
+    if (!isChatting) return;
+
+    const now = Date.now();
+    if (now - this.lastTypingSentAt >= 1800) {
+      this.lastTypingSentAt = now;
+      this.client.sendTyping(true);
+    }
+  }
+
+  private async connectClientInternal(params: {
+    host: string;
+    port: number;
+    pin?: string;
+    isHosting: boolean;
+    displayEndpoint: string;
+  }): Promise<void> {
+    const cli = new RoomClient();
+    this.client = cli;
+
+    await cli.connect({
+      host: params.host,
+      port: params.port,
+      nickname: this.preferredNick,
+      pin: params.pin,
+      events: {
+        onWelcome: (welcome) => {
+          this.preferredNick = welcome.assignedNick;
+          this.store.setSessionConnected({
+            roomName: welcome.roomName,
+            endpoint: params.displayEndpoint,
+            isHosting: params.isHosting,
+            selfId: welcome.selfId,
+            selfNick: welcome.assignedNick,
+            peers: welcome.peers,
+            history: welcome.history,
+          });
+        },
+        onPeerJoined: (peer, peers) => {
+          this.store.updatePeers(
+            peers,
+            `MCP server "${peer.nickname}" connected (${peers.length} active)`,
+          );
+        },
+        onPeerLeft: (nickname, peers) => {
+          this.store.updatePeers(
+            peers,
+            `MCP server "${nickname}" disconnected (${peers.length} active)`,
+          );
+        },
+        onPeerRenamed: (oldNick, newNick, peers) => {
+          this.store.updatePeers(peers, `MCP server "${oldNick}" rebound as "${newNick}"`);
+        },
+        onMessage: (msg) => {
+          this.store.addChatMessage(msg);
+        },
+        onTyping: (fromNick, active) => {
+          this.store.setPeerTyping(fromNick, active);
+        },
+        onFileOffer: (offer) => {
+          this.store.addFileOffer(offer);
+        },
+        onFileProgress: (transferId, received, total) => {
+          this.store.updateFileStatus(transferId, {
+            status: "downloading",
+            progressText: `${received}/${total} chunks`,
+          });
+        },
+        onFileSaved: (transferId, savedPath) => {
+          this.store.updateFileStatus(transferId, {
+            status: "saved",
+            savedPath,
+          });
+        },
+        onFileError: (transferId, reason) => {
+          this.store.updateFileStatus(transferId, {
+            status: "error",
+            progressText: reason,
+          });
+        },
+        onError: (_code, message) => {
+          this.store.addSystemNotice(message, "error");
+        },
+        onDisconnect: (reason) => {
+          if (this.client === cli) {
+            this.client = null;
+          }
+          this.store.setDisconnected(reason);
+        },
+      },
+    });
+  }
+}

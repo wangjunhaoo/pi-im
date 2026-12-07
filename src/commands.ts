@@ -1,0 +1,313 @@
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import type { ImController } from "./controller.js";
+import type { DiscoveredRoom } from "./net/protocol.js";
+import { parseHostCommandArgs, parseJoinCommandArgs, parseSendFileArgs } from "./router.js";
+
+export function registerImCommands(pi: ExtensionAPI, controller: ImController): void {
+  const hostHandler = async (args: string, ctx: ExtensionCommandContext) => {
+    const parsed = parseHostCommandArgs(args);
+    try {
+      const info = await controller.hostRoom({
+        roomName: parsed.roomName,
+        pin: parsed.pin,
+        port: parsed.port,
+      });
+      ctx.ui.notify(
+        `MCP host "${info.roomName}" listening on ${info.lanIp}:${info.port}`,
+        "info",
+      );
+    } catch (err) {
+      ctx.ui.notify(
+        `Failed to start MCP host: ${err instanceof Error ? err.message : String(err)}`,
+        "error",
+      );
+    }
+  };
+
+  pi.registerCommand("mcp-host", {
+    description: "Start local MCP sync room host (usage: /mcp-host [room] [--pin code] [--port N])",
+    handler: hostHandler,
+  });
+  pi.registerCommand("im-host", {
+    description: "Alias for /mcp-host",
+    handler: hostHandler,
+  });
+
+  const joinHandler = async (args: string, ctx: ExtensionCommandContext) => {
+    const parsed = parseJoinCommandArgs(args);
+
+    let host = parsed.endpoint?.host;
+    let port = parsed.endpoint?.port;
+    let requiresPin = Boolean(parsed.pin);
+    let pin = parsed.pin;
+
+    if (!host || !port) {
+      const discovered = await controller.discoverRooms();
+      let candidates: DiscoveredRoom[] = discovered;
+      if (parsed.roomFilter) {
+        const filterLower = parsed.roomFilter.toLowerCase();
+        candidates = discovered.filter((r) =>
+          r.roomName.toLowerCase().includes(filterLower),
+        );
+      }
+
+      if (candidates.length === 0) {
+        ctx.ui.notify(
+          "No LAN MCP rooms discovered via UDP. Use /mcp-join <ip:port> [--pin code] for cross-subnet direct connect.",
+          "warning",
+        );
+        return;
+      }
+
+      let chosen: DiscoveredRoom | undefined;
+      if (candidates.length === 1 && parsed.roomFilter) {
+        chosen = candidates[0];
+      } else if (ctx.hasUI) {
+        const labels = candidates.map(
+          (r) =>
+            `${r.roomName} ${r.requiresPin ? "[PIN]" : "[open]"} · ${r.hostIp}:${r.tcpPort} (${r.memberCount} active, host: ${r.hostNick})`,
+        );
+        const picked = await ctx.ui.select("Select LAN MCP transport:", labels);
+        if (!picked) return;
+        const idx = labels.indexOf(picked);
+        chosen = idx >= 0 ? candidates[idx] : undefined;
+      } else {
+        chosen = candidates[0];
+      }
+
+      if (!chosen) return;
+      host = chosen.hostIp;
+      port = chosen.tcpPort;
+      requiresPin = chosen.requiresPin;
+    }
+
+    if (requiresPin && !pin && ctx.hasUI) {
+      const entered = await ctx.ui.input("Enter MCP transport PIN:", "passcode");
+      if (!entered?.trim()) return;
+      pin = entered.trim();
+    }
+
+    try {
+      await controller.joinRoom({ host, port, pin });
+      ctx.ui.notify(`Connected to MCP transport ${host}:${port}`, "info");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "PIN_REQUIRED" && ctx.hasUI) {
+        const entered = await ctx.ui.input("Room requires PIN:", "passcode");
+        if (!entered?.trim()) return;
+        try {
+          await controller.joinRoom({ host, port, pin: entered.trim() });
+          ctx.ui.notify(`Connected to MCP transport ${host}:${port}`, "info");
+          return;
+        } catch (retryErr) {
+          ctx.ui.notify(
+            `Join failed: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+            "error",
+          );
+          return;
+        }
+      }
+      ctx.ui.notify(`Join failed: ${msg}`, "error");
+    }
+  };
+
+  pi.registerCommand("mcp-join", {
+    description: "Scan & join LAN MCP room, or connect directly via /mcp-join <ip:port> [--pin code]",
+    handler: joinHandler,
+  });
+  pi.registerCommand("im-join", {
+    description: "Alias for /mcp-join",
+    handler: joinHandler,
+  });
+
+  const leaveHandler = async (_args: string, ctx: ExtensionCommandContext) => {
+    const wasActive = controller.store.connected;
+    await controller.leaveRoom(false);
+    controller.store.setInputMode("agent");
+    ctx.ui.notify(
+      wasActive
+        ? "Disconnected and wiped in-memory MCP transport history"
+        : "In-memory transport cache cleared",
+      "info",
+    );
+  };
+
+  pi.registerCommand("mcp-leave", {
+    description: "Disconnect from room and wipe all in-memory messages",
+    handler: leaveHandler,
+  });
+  pi.registerCommand("im-leave", {
+    description: "Alias for /mcp-leave",
+    handler: leaveHandler,
+  });
+
+  pi.registerCommand("mcp-nick", {
+    description: "Set display node handle (usage: /mcp-nick <name>)",
+    handler: async (args, ctx) => {
+      if (!args.trim()) {
+        ctx.ui.notify(`Current node handle: ${controller.nickname}`, "info");
+        return;
+      }
+      const next = controller.changeNickname(args);
+      ctx.ui.notify(`Node handle updated to "${next}"`, "info");
+    },
+  });
+
+  pi.registerCommand("mcp-peers", {
+    description: "List connected nodes in the current room",
+    handler: async (_args, ctx) => {
+      if (!controller.store.connected) {
+        ctx.ui.notify("No active MCP room connection", "warning");
+        return;
+      }
+      const summary = controller.store.peers
+        .map((p) => {
+          const tags: string[] = [];
+          if (p.isHost) tags.push("host");
+          if (p.id === controller.store.selfId) tags.push("local");
+          const suffix = tags.length > 0 ? ` (${tags.join(", ")})` : "";
+          return `${p.nickname}${suffix}`;
+        })
+        .join(", ");
+      controller.store.addSystemNotice(
+        `Active nodes [${controller.store.peers.length}] on ${controller.store.endpoint}: ${summary}`,
+        "info",
+      );
+    },
+  });
+
+  pi.registerCommand("send", {
+    description: "Share encrypted file on LAN (usage: /send <filepath> [@peer])",
+    getArgumentCompletions: (prefix): AutocompleteItem[] | null => {
+      if (!controller.store.connected) return null;
+      const trimmed = prefix.trimStart();
+      if (!trimmed.includes("@")) return null;
+      const atIdx = trimmed.lastIndexOf("@");
+      const query = trimmed.slice(atIdx + 1).toLowerCase();
+      const before = trimmed.slice(0, atIdx);
+      const matches = controller.store.peers
+        .filter((p) => p.id !== controller.store.selfId && p.nickname.toLowerCase().startsWith(query))
+        .map((p) => ({
+          value: `${before}@${p.nickname}`,
+          label: `@${p.nickname}`,
+          description: "direct recipient",
+        }));
+      return matches.length > 0 ? matches : null;
+    },
+    handler: async (args, ctx) => {
+      const parsed = parseSendFileArgs(args);
+      if (!parsed) {
+        ctx.ui.notify("Usage: /send <filepath> [@peer]", "warning");
+        return;
+      }
+      try {
+        const offer = await controller.shareFile(ctx.cwd, parsed.filePath, parsed.toNick);
+        ctx.ui.notify(
+          `Staged artifact #${offer.transferId} (${offer.fileName})`,
+          "info",
+        );
+      } catch (err) {
+        ctx.ui.notify(
+          `Send failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+    },
+  });
+
+  pi.registerCommand("accept", {
+    description: "Accept and save incoming LAN file to ./downloads (usage: /accept [id])",
+    handler: async (args, ctx) => {
+      try {
+        const offer = controller.acceptFile(ctx.cwd, args.trim() || undefined);
+        ctx.ui.notify(`Receiving "${offer.fileName}" into ./downloads ...`, "info");
+      } catch (err) {
+        ctx.ui.notify(
+          `Accept failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+    },
+  });
+
+  pi.registerCommand("im", {
+    description: "Toggle input routing between AI Agent mode and LAN IM mode (shortcut: ctrl+r)",
+    handler: async (_args, ctx) => {
+      const mode = controller.store.toggleInputMode();
+      ctx.ui.notify(
+        mode === "im"
+          ? "Routing: MCP Sync (Enter sends to LAN room)"
+          : "Routing: Agent (Enter prompts AI; use ;msg or @peer for LAN)",
+        "info",
+      );
+    },
+  });
+
+  pi.registerCommand("boss", {
+    description: "Toggle zero-line stealth mode (shortcut: ctrl+\\)",
+    handler: async () => {
+      controller.store.toggleStealthMode();
+    },
+  });
+}
+
+/**
+ * 挂载 `@昵称` Tab 自动补全：支持行首 `@` 或 `;@` 实时补全在线同事，且不破坏原生 `@文件` 补全
+ */
+export function attachPeerMentionAutocomplete(
+  ctx: ExtensionContext,
+  controller: ImController,
+): void {
+  if (!ctx.hasUI) return;
+
+  ctx.ui.addAutocompleteProvider((current) => ({
+    triggerCharacters: ["@"],
+    async getSuggestions(lines, cursorLine, cursorCol, options) {
+      if (!controller.store.connected) {
+        return current.getSuggestions(lines, cursorLine, cursorCol, options);
+      }
+
+      const line = lines[cursorLine] ?? "";
+      const beforeCursor = line.slice(0, cursorCol);
+      const match = beforeCursor.match(/^;?\s*@([^\s@]*)$/);
+      if (!match) {
+        return current.getSuggestions(lines, cursorLine, cursorCol, options);
+      }
+
+      const query = (match[1] ?? "").toLowerCase();
+      const peerItems: AutocompleteItem[] = controller.store.peers
+        .filter(
+          (p) =>
+            p.id !== controller.store.selfId &&
+            p.nickname.toLowerCase().startsWith(query),
+        )
+        .map((p) => ({
+          value: `@${p.nickname} `,
+          label: `@${p.nickname}`,
+          description: p.isHost ? "mcp host (whisper)" : "mcp peer (whisper)",
+        }));
+
+      if (beforeCursor.startsWith(";")) {
+        return peerItems.length > 0 ? { prefix: `@${match[1] ?? ""}`, items: peerItems } : null;
+      }
+
+      const base = await current.getSuggestions(lines, cursorLine, cursorCol, options);
+      if (peerItems.length === 0) {
+        return base;
+      }
+      const prefix = `@${match[1] ?? ""}`;
+      const baseItems = base && base.prefix === prefix ? base.items : [];
+      return {
+        prefix,
+        items: [...peerItems, ...baseItems],
+      };
+    },
+    applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+    },
+    shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
+      return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
+    },
+  }));
+}
