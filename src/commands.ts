@@ -3,6 +3,7 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { ImController } from "./controller.js";
 import type { DiscoveredRoom } from "./net/protocol.js";
 import { parseHostCommandArgs, parseJoinCommandArgs, parseSendFileArgs } from "./router.js";
+import type { NotifyMode } from "./ui/notifier.js";
 
 export function registerImCommands(pi: ExtensionAPI, controller: ImController): void {
   const hostHandler = async (args: string, ctx: ExtensionCommandContext) => {
@@ -247,7 +248,7 @@ export function registerImCommands(pi: ExtensionAPI, controller: ImController): 
   pi.registerCommand("boss", {
     description: "Toggle zero-line stealth mode (shortcut: ctrl+\\)",
     handler: async () => {
-      controller.store.toggleStealthMode();
+      controller.toggleStealthMode();
     },
   });
 
@@ -283,6 +284,52 @@ export function registerImCommands(pi: ExtensionAPI, controller: ImController): 
   pi.registerCommand("recall", {
     description: "Alias for /r",
     handler: recallHandler,
+  });
+
+  const NOTIFY_SUBCOMMANDS = ["stealth", "preview", "off", "test"] as const;
+  pi.registerCommand("notify", {
+    description:
+      "Configure macOS banner notifications (usage: /notify [stealth|preview|off|test])",
+    getArgumentCompletions: (prefix): AutocompleteItem[] | null => {
+      const q = prefix.trim().toLowerCase();
+      const items = NOTIFY_SUBCOMMANDS.filter((c) => c.startsWith(q)).map((c) => ({
+        value: c,
+        label: c,
+        description:
+          c === "stealth"
+            ? "Camouflaged tool completion banner (default)"
+            : c === "preview"
+              ? "Show sender & message snippet"
+              : c === "off"
+                ? "Disable desktop notifications"
+                : "Send a test banner to macOS Notification Center",
+      }));
+      return items.length > 0 ? items : null;
+    },
+    handler: async (args, ctx) => {
+      const sub = args.trim().toLowerCase();
+      if (!sub) {
+        ctx.ui.notify(
+          `Desktop notification mode: ${controller.notifier.currentMode} (options: stealth | preview | off | test)`,
+          "info",
+        );
+        return;
+      }
+      if (sub === "test") {
+        controller.notifier.sendTestBanner();
+        ctx.ui.notify(
+          "Dispatched test banner (if hidden, check macOS System Settings -> Notifications for your terminal / Script Editor)",
+          "info",
+        );
+        return;
+      }
+      if (sub === "stealth" || sub === "preview" || sub === "off") {
+        controller.setNotifyMode(sub as NotifyMode);
+        ctx.ui.notify(`Desktop notification mode set to "${sub}"`, "info");
+        return;
+      }
+      ctx.ui.notify("Usage: /notify [stealth|preview|off|test]", "warning");
+    },
   });
 }
 

@@ -164,7 +164,7 @@ export default function lanImExtension(pi: ExtensionAPI): void {
   pi.registerShortcut("ctrl+\\", {
     description: "Boss key: toggle zero-line stealth mode",
     handler: async () => {
-      controller.store.toggleStealthMode();
+      controller.toggleStealthMode();
     },
   });
 
@@ -195,6 +195,7 @@ export default function lanImExtension(pi: ExtensionAPI): void {
 
     // 进程退出或热重载时彻底释放底层 TCP/UDP 套接字并清空内存；普通切会话(/new)可不断线继续保持房间连接
     if (event.reason === "quit" || event.reason === "reload") {
+      controller.notifier.dispose();
       await controller.leaveRoom(false);
     }
   });

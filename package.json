@@ -1,6 +1,6 @@
 {
   "name": "pi-im",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Stealth LAN encrypted IM extension for pi coding agent with Claude Code style tool-stream camouflage",
   "type": "module",
   "keywords": [

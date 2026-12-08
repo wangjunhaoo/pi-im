@@ -5,6 +5,7 @@ import { scanLanRooms } from "./net/discovery.js";
 import { type DiscoveredRoom, type FileOfferPayload, sanitizeNickname } from "./net/protocol.js";
 import { RoomServer } from "./net/server.js";
 import { EphemeralImStore } from "./state/store.js";
+import { MacDesktopNotifier, type NotifyMode } from "./ui/notifier.js";
 
 function resolveDefaultNickname(): string {
   try {
@@ -33,6 +34,9 @@ export function getPrimaryLanIp(): string {
  */
 export class ImController {
   readonly store = new EphemeralImStore();
+  readonly notifier = new MacDesktopNotifier({
+    isSuppressed: () => this.store.stealthMode,
+  });
 
   private server: RoomServer | null = null;
   private client: RoomClient | null = null;
@@ -105,6 +109,7 @@ export class ImController {
   }
 
   async leaveRoom(silent = false): Promise<void> {
+    this.notifier.cancelPending();
     if (this.client) {
       this.client.disconnect();
       this.client = null;
@@ -176,6 +181,18 @@ export class ImController {
     return targets.length;
   }
 
+  setNotifyMode(mode: NotifyMode): void {
+    this.notifier.setMode(mode);
+  }
+
+  toggleStealthMode(): boolean {
+    const enabled = this.store.toggleStealthMode();
+    if (enabled) {
+      this.notifier.cancelPending();
+    }
+    return enabled;
+  }
+
   notifyLocalKeystroke(currentEditorText: string): void {
     if (!this.client?.connected) return;
     const isChatting =
@@ -236,12 +253,34 @@ export class ImController {
         },
         onMessage: (msg) => {
           this.store.addChatMessage(msg);
+          if (msg.fromId !== this.store.selfId) {
+            this.notifier.notifyIncoming(
+              {
+                kind: "chat",
+                fromNick: msg.fromNick,
+                isDirect: Boolean(msg.toNick),
+                text: msg.text,
+              },
+              { bossStealthActive: this.store.stealthMode },
+            );
+          }
         },
         onTyping: (fromNick, active) => {
           this.store.setPeerTyping(fromNick, active);
         },
         onFileOffer: (offer) => {
           this.store.addFileOffer(offer);
+          if (offer.fromId !== this.store.selfId) {
+            this.notifier.notifyIncoming(
+              {
+                kind: "file",
+                fromNick: offer.fromNick,
+                isDirect: Boolean(offer.toNick),
+                fileName: offer.fileName,
+              },
+              { bossStealthActive: this.store.stealthMode },
+            );
+          }
         },
         onFileProgress: (transferId, received, total) => {
           this.store.updateFileStatus(transferId, {
