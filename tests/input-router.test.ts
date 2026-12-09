@@ -124,7 +124,7 @@ describe("EphemeralImStore & CamouflageFeedComponent TUI rendering", () => {
     store.toggleInputMode();
     expect(store.formatStatusBarText()).toBe("mcp: 2 synced · auto");
 
-    // 开启老板键隐身期间收到他人消息，底栏仅显示暗语星号 `*`
+    // 开启老板键隐身期间收到他人消息，底栏仅显示暗语星号 `*`，且暂不吐出已读回执 ID
     store.setStealthMode(true);
     expect(store.formatStatusBarText()).toBe("mcp: 2");
     store.addChatMessage({
@@ -136,6 +136,7 @@ describe("EphemeralImStore & CamouflageFeedComponent TUI rendering", () => {
       timestamp: Date.now(),
     });
     expect(store.formatStatusBarText()).toBe("mcp: 2*");
+    expect(store.drainVisiblePendingReadAcks()).toEqual([]);
 
     const fakeTui = {
       terminal: { rows: 36, cols: 80 },
@@ -152,19 +153,52 @@ describe("EphemeralImStore & CamouflageFeedComponent TUI rendering", () => {
     });
     expect(compWithRealSession.render(72)).toEqual([]);
 
-    // 解除老板键后恢复显示，且暗语星号自动清除，每行可见宽度严格 <= 72
+    // 解除老板键后恢复显示，暗语星号清除，且此时才吐出积压的已读回执 ID
     store.setStealthMode(false);
     expect(store.formatStatusBarText()).toBe("mcp: 2 synced · auto");
+    expect(store.drainVisiblePendingReadAcks()).toEqual(["m1"]);
+    // 幂等清空：再次获取为空
+    expect(store.drainVisiblePendingReadAcks()).toEqual([]);
+
+    // 本人发一条群聊消息，验证从 `○ 0/1` -> `✓✓ 1/1` 的已读徽标渲染与 /reads 明细
+    store.addChatMessage({
+      id: "self-m2",
+      seq: 2,
+      fromId: "p1",
+      fromNick: "junhao",
+      text: "收到，马上改",
+      timestamp: Date.now(),
+    });
+    compWithRealSession.invalidate();
+    expect(compWithRealSession.render(72).join("\n")).toContain("○ 0/1");
+
+    store.applyReadSync("zhangsan", ["self-m2"]);
+    expect(store.getRecentSelfReadReceipts(1)).toEqual([
+      {
+        snippet: "收到，马上改",
+        toNick: undefined,
+        acked: ["zhangsan"],
+        pending: [],
+      },
+    ]);
 
     compWithRealSession.invalidate();
     const lines = compWithRealSession.render(72);
     expect(lines.length).toBeGreaterThan(2);
     const plainJoined = lines.join("\n");
+    expect(plainJoined).toContain("✓✓ 1/1");
     expect(plainJoined).toContain("Task");
     expect(plainJoined).toContain("zhangsan");
     for (const line of lines) {
       expect(visibleWidth(line)).toBeLessThanOrEqual(72);
     }
+
+    // 仅清空聊天流但保持房间连接与在线人数不变（/clear 行为）
+    store.clearFeedItems();
+    expect(store.items).toHaveLength(0);
+    expect(store.connected).toBe(true);
+    expect(store.peers).toHaveLength(2);
+    expect(store.hasUnreadInStealth).toBe(false);
 
     // 退房抹除内存
     store.wipeAllMemory();

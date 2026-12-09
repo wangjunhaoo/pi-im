@@ -166,6 +166,30 @@ describe("RoomServer, RoomClient, UDP discovery & encrypted file transfer", () =
     });
     expect(daveHistory).toHaveLength(1);
     expect(daveHistory[0]?.text).toBe("中午点咖啡吗？");
+
+    // 验证群聊与私聊已读回执同步（且防第三方伪造私聊已读）
+    const groupMsgId = charlieMsgs[0]!.id;
+    const dmMsgId = charlieMsgs[1]!.id;
+    const aliceReadSyncs: { reader: string; ids: string[] }[] = [];
+    (
+      alice as unknown as {
+        events: { onReadSync?: (r: string, ids: string[]) => void };
+      }
+    ).events.onReadSync = (reader, ids) => {
+      aliceReadSyncs.push({ reader, ids });
+    };
+
+    // alice-2 试图伪造对 alice->charlie 私聊的已读回执，必须被服务端静默过滤
+    aliceDup.sendReadAck([dmMsgId]);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(aliceReadSyncs).toHaveLength(0);
+
+    // charlie 正常回传群聊与私聊已读回执 -> alice 收到两项 READ_SYNC
+    charlie.sendReadAck([groupMsgId, dmMsgId]);
+    await waitForCondition(() => aliceReadSyncs.length === 2);
+    const syncedIds = aliceReadSyncs.flatMap((s) => s.ids);
+    expect(syncedIds).toContain(groupMsgId);
+    expect(syncedIds).toContain(dmMsgId);
   });
 
   it("streams multi-chunk binary files with SHA-256 verification and blocks unauthorized DM file claim", async () => {
@@ -339,5 +363,37 @@ describe("RoomServer, RoomClient, UDP discovery & encrypted file transfer", () =
     });
     expect(charlieHistory).toHaveLength(1);
     expect(charlieHistory[0]?.text).toBe("这条正常保留");
+
+    // 非房主 Bob 尝试执行全房间清屏必须被 FORBIDDEN 拦截
+    bob.requestRoomClear();
+    await waitForCondition(() => bobErrors.includes("FORBIDDEN"));
+
+    // 房主 Alice（首个 127.0.0.1 连接）执行全房间清屏 -> 全员触发 onRoomCleared 且房主历史清零
+    let bobCleared = false;
+    let aliceCleared = false;
+    (bob as unknown as { events: { onRoomCleared?: () => void } }).events.onRoomCleared = () => {
+      bobCleared = true;
+    };
+    (alice as unknown as { events: { onRoomCleared?: () => void } }).events.onRoomCleared = () => {
+      aliceCleared = true;
+    };
+
+    alice.requestRoomClear();
+    await waitForCondition(() => bobCleared && aliceCleared);
+
+    let daveHistory: ChatMessagePayload[] = [{ id: "dummy", seq: 1, fromId: "x", fromNick: "x", text: "x", timestamp: 0 }];
+    const dave = new RoomClient();
+    clients.push(dave);
+    await dave.connect({
+      host: "127.0.0.1",
+      port,
+      nickname: "dave",
+      events: {
+        onWelcome: (info) => {
+          daveHistory = info.history;
+        },
+      },
+    });
+    expect(daveHistory).toHaveLength(0);
   });
 });

@@ -1,10 +1,21 @@
 import { networkInterfaces, userInfo } from "node:os";
 import { resolve } from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { RoomClient } from "./net/client.js";
 import { scanLanRooms } from "./net/discovery.js";
-import { type DiscoveredRoom, type FileOfferPayload, sanitizeNickname } from "./net/protocol.js";
+import {
+  type ChatImageAttachment,
+  type DiscoveredRoom,
+  type FileOfferPayload,
+  sanitizeNickname,
+} from "./net/protocol.js";
 import { RoomServer } from "./net/server.js";
 import { EphemeralImStore } from "./state/store.js";
+import {
+  loadLocalImageAttachment,
+  openEphemeralQuickLook,
+  prepareOutgoingChatPayload,
+} from "./ui/image-utils.js";
 import { MacDesktopNotifier, type NotifyMode } from "./ui/notifier.js";
 
 function resolveDefaultNickname(): string {
@@ -126,12 +137,63 @@ export class ImController {
     }
   }
 
-  sendChat(text: string, toNick?: string): void {
+  sendChat(text: string, toNick?: string, images?: ChatImageAttachment[]): void {
     if (!this.client || !this.client.connected) {
       throw new Error("Not connected to any MCP room");
     }
     this.lastTypingSentAt = 0;
-    this.client.sendChat(text, toNick);
+    this.client.sendChat(text, toNick, images);
+  }
+
+  /** 解析文本中的 Pebrel Cmd+V 图片路径及 Ctrl+V 剪贴板图片并发送内联图文消息 */
+  async sendRichChat(params: {
+    text: string;
+    toNick?: string;
+    attachedImages?: readonly ImageContent[];
+    cwd: string;
+  }): Promise<void> {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    const prepared = await prepareOutgoingChatPayload({
+      text: params.text,
+      attachedImages: params.attachedImages,
+      cwd: params.cwd,
+    });
+    if (!prepared.text && prepared.images.length === 0) {
+      return;
+    }
+    this.sendChat(
+      prepared.text,
+      params.toNick,
+      prepared.images.length > 0 ? prepared.images : undefined,
+    );
+  }
+
+  async sendInlineImageFile(cwd: string, rawPath: string, toNick?: string): Promise<void> {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    const cleanPath = rawPath.startsWith("@") ? rawPath.slice(1) : rawPath;
+    const fullPath = resolve(cwd, cleanPath);
+    const attachment = await loadLocalImageAttachment(fullPath);
+    if (!attachment) {
+      throw new Error(`Unsupported or unreadable image file: ${fullPath}`);
+    }
+    this.sendChat("", toNick, [attachment]);
+  }
+
+  previewImageInQuickLook(viewId?: number): number {
+    const img = this.store.getImageByViewId(viewId);
+    if (!img) {
+      throw new Error(
+        viewId !== undefined
+          ? `Image #${viewId} not found in memory`
+          : "No inline images in current session memory",
+      );
+    }
+    openEphemeralQuickLook(img);
+    return img.viewId;
   }
 
   changeNickname(newNick: string): string {
@@ -189,8 +251,36 @@ export class ImController {
     const enabled = this.store.toggleStealthMode();
     if (enabled) {
       this.notifier.cancelPending();
+    } else {
+      // 关闭老板键恢复显示时，自动补发隐身期间积压消息的已读回执
+      this.flushPendingReadAcks();
     }
     return enabled;
+  }
+
+  flushPendingReadAcks(): void {
+    if (!this.client || !this.client.connected) return;
+    const ackIds = this.store.drainVisiblePendingReadAcks();
+    if (ackIds.length > 0) {
+      this.client.sendReadAck(ackIds);
+    }
+  }
+
+  /** 清空本地聊天视口内容（保持当前房间连接不断线） */
+  clearLocalFeed(): void {
+    this.notifier.cancelPending();
+    this.store.clearFeedItems();
+  }
+
+  /** 房主清空全房间所有成员的聊天屏幕与历史缓冲 */
+  clearRoomFeedForAll(): void {
+    if (!this.client || !this.client.connected) {
+      throw new Error("Not connected to any MCP room");
+    }
+    if (!this.store.isHosting) {
+      throw new Error("Only the room host can run /clear all");
+    }
+    this.client.requestRoomClear();
   }
 
   notifyLocalKeystroke(currentEditorText: string): void {
@@ -235,6 +325,7 @@ export class ImController {
             peers: welcome.peers,
             history: welcome.history,
           });
+          this.flushPendingReadAcks();
         },
         onPeerJoined: (peer, peers) => {
           this.store.updatePeers(
@@ -254,6 +345,7 @@ export class ImController {
         onMessage: (msg) => {
           this.store.addChatMessage(msg);
           if (msg.fromId !== this.store.selfId) {
+            this.flushPendingReadAcks();
             this.notifier.notifyIncoming(
               {
                 kind: "chat",
@@ -302,6 +394,12 @@ export class ImController {
         },
         onRecalled: (targets) => {
           this.store.removeRecalledItems(targets);
+        },
+        onReadSync: (readerNick, messageIds) => {
+          this.store.applyReadSync(readerNick, messageIds);
+        },
+        onRoomCleared: () => {
+          this.clearLocalFeed();
         },
         onError: (_code, message) => {
           this.store.addSystemNotice(message, "error");

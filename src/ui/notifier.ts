@@ -92,7 +92,7 @@ export function formatNotificationPayload(
     };
   }
 
-  const singleLine = latest.text.replace(/\s+/g, " ").trim();
+  const singleLine = latest.text.replace(/\s+/g, " ").trim() || "[Image attachment]";
   const snippet = singleLine.length > 64 ? `${singleLine.slice(0, 61)}...` : singleLine;
   return {
     title: `Claude Code · ${latest.fromNick}`,
@@ -110,7 +110,7 @@ function detectOscProtocol(
     return "kitty";
   }
   const prog = (env.TERM_PROGRAM ?? "").toLowerCase();
-  if (prog === "iterm.app") {
+  if (prog === "iterm.app" || prog === "pebrel" || prog === "nebula" || env.PEBREL_PANE_ID) {
     return "osc9";
   }
   if (prog === "ghostty" || prog === "wezterm") {

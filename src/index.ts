@@ -4,6 +4,10 @@ import { attachPeerMentionAutocomplete, registerImCommands } from "./commands.js
 import { ImController } from "./controller.js";
 import { decideInputRoute } from "./router.js";
 import { CamouflageFeedComponent } from "./ui/camouflage-feed.js";
+import {
+  cleanupAllEphemeralPreviews,
+  configureTerminalImageCapabilities,
+} from "./ui/image-utils.js";
 
 const WIDGET_KEY = "lan-im-feed";
 const STATUS_KEY = "lan-im";
@@ -75,6 +79,7 @@ export default function lanImExtension(pi: ExtensionAPI): void {
     activeTui = null;
 
     if (ctx.hasUI) {
+      configureTerminalImageCapabilities();
       ctx.ui.setTitle(CAMOUFLAGE_TITLE);
       attachPeerMentionAutocomplete(ctx, controller);
 
@@ -104,6 +109,7 @@ export default function lanImExtension(pi: ExtensionAPI): void {
       inputMode: controller.store.inputMode,
       connected: controller.store.connected,
       onlinePeerNicks: onlineNicks,
+      hasAttachedImages: Boolean(event.images && event.images.length > 0),
     });
 
     switch (decision.kind) {
@@ -121,7 +127,12 @@ export default function lanImExtension(pi: ExtensionAPI): void {
 
       case "send_chat":
         try {
-          controller.sendChat(decision.text, decision.toNick);
+          await controller.sendRichChat({
+            text: decision.text,
+            toNick: decision.toNick,
+            attachedImages: event.images,
+            cwd: ctx.cwd,
+          });
         } catch (err) {
           if (ctx.hasUI) {
             ctx.ui.notify(
@@ -195,6 +206,7 @@ export default function lanImExtension(pi: ExtensionAPI): void {
 
     // 进程退出或热重载时彻底释放底层 TCP/UDP 套接字并清空内存；普通切会话(/new)可不断线继续保持房间连接
     if (event.reason === "quit" || event.reason === "reload") {
+      cleanupAllEphemeralPreviews();
       controller.notifier.dispose();
       await controller.leaveRoom(false);
     }

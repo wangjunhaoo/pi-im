@@ -10,7 +10,10 @@ export const BROADCAST_INTERVAL_MS = 2000;
 export const HEARTBEAT_INTERVAL_MS = 15000;
 export const HEARTBEAT_TIMEOUT_MS = 42000;
 export const HANDSHAKE_TIMEOUT_MS = 8000;
-export const MAX_FRAME_BYTES = 256 * 1024;
+export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
+export const MAX_INLINE_IMAGE_BYTES = 1536 * 1024;
+export const MAX_IMAGES_PER_MESSAGE = 4;
+export const MAX_HISTORY_IMAGE_MESSAGES = 15;
 export const FILE_CHUNK_BYTES = 64 * 1024;
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_HISTORY_MESSAGES = 100;
@@ -26,6 +29,14 @@ export interface PeerInfo {
   rttMs?: number;
 }
 
+export interface ChatImageAttachment {
+  mimeType: string;
+  dataB64: string;
+  widthPx?: number;
+  heightPx?: number;
+  fileName?: string;
+}
+
 export interface ChatMessagePayload {
   id: string;
   seq: number;
@@ -34,6 +45,9 @@ export interface ChatMessagePayload {
   /** 若存在则为点对点私聊目标昵称，群聊为 undefined */
   toNick?: string;
   text: string;
+  images?: ChatImageAttachment[];
+  /** 已读该消息的成员昵称列表（不含发送者本人） */
+  readBy?: string[];
   timestamp: number;
 }
 
@@ -125,7 +139,7 @@ export type SecurePacket =
   | { type: "PEER_LEFT"; peerId: string; nickname: string; peers: PeerInfo[] }
   | { type: "PEER_RENAMED"; peerId: string; oldNick: string; newNick: string; peers: PeerInfo[] }
   | { type: "NICK_CHANGE"; newNick: string }
-  | { type: "CHAT_SEND"; text: string; toNick?: string }
+  | { type: "CHAT_SEND"; text: string; toNick?: string; images?: ChatImageAttachment[] }
   | { type: "CHAT_MSG"; message: ChatMessagePayload }
   | { type: "TYPING"; fromNick: string; active: boolean }
   | { type: "FILE_OFFER"; offer: FileOfferPayload }
@@ -142,6 +156,9 @@ export type SecurePacket =
   | { type: "FILE_ABORT"; transferId: string; reason: string; targetNick?: string }
   | { type: "RECALL_REQ"; targets: RecallItemRef[] }
   | { type: "RECALL_SYNC"; targets: RecallItemRef[] }
+  | { type: "READ_ACK"; messageIds: string[] }
+  | { type: "READ_SYNC"; readerNick: string; messageIds: string[] }
+  | { type: "ROOM_CLEAR" }
   | { type: "PING"; ts: number }
   | { type: "PONG"; ts: number }
   | { type: "ROOM_CLOSING"; reason: string }

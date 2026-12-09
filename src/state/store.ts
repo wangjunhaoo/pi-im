@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import {
+  type ChatImageAttachment,
   type ChatMessagePayload,
   type FileOfferPayload,
   MAX_STORE_MESSAGES,
@@ -10,6 +11,11 @@ import {
 
 export type InputRoutingMode = "agent" | "im";
 
+export interface StoredChatImage extends ChatImageAttachment {
+  viewId: number;
+  fromNick: string;
+}
+
 export type FeedItem =
   | {
       kind: "chat";
@@ -19,6 +25,8 @@ export type FeedItem =
       toNick?: string;
       isSelf: boolean;
       text: string;
+      images?: StoredChatImage[];
+      readBy: string[];
       timestamp: number;
     }
   | {
@@ -59,6 +67,8 @@ export class EphemeralImStore {
 
   private _peers: PeerInfo[] = [];
   private _items: FeedItem[] = [];
+  private _nextImageViewId = 1;
+  private readonly _pendingReadAckIds = new Set<string>();
   private readonly _typingTimers = new Map<string, NodeJS.Timeout>();
   private readonly _listeners = new Set<StoreListener>();
 
@@ -145,17 +155,26 @@ export class EphemeralImStore {
     this._selfNick = params.selfNick;
     this._peers = [...params.peers];
     this._items = [];
+    this._nextImageViewId = 1;
+    this._pendingReadAckIds.clear();
     this._scrollLinesFromBottom = 0;
 
     for (const msg of params.history) {
+      const isSelf = msg.fromId === params.selfId;
+      const alreadyReadByMe = Boolean(msg.readBy?.includes(params.selfNick));
+      if (!isSelf && !alreadyReadByMe) {
+        this._pendingReadAckIds.add(msg.id);
+      }
       this.pushItemInternal({
         kind: "chat",
         id: msg.id,
         fromId: msg.fromId,
         fromNick: msg.fromNick,
         toNick: msg.toNick,
-        isSelf: msg.fromId === params.selfId,
+        isSelf,
         text: msg.text,
+        images: this.assignImageViewIds(msg.images, msg.fromNick),
+        readBy: msg.readBy ? [...msg.readBy] : [],
         timestamp: msg.timestamp,
       });
     }
@@ -192,6 +211,16 @@ export class EphemeralImStore {
     this.emit();
   }
 
+  /** 仅清空本地内存中的聊天/系统/文件消息流，保持房间在线连接与成员状态不变 */
+  clearFeedItems(): void {
+    this._items = [];
+    this._nextImageViewId = 1;
+    this._pendingReadAckIds.clear();
+    this._hasUnreadInStealth = false;
+    this._scrollLinesFromBottom = 0;
+    this.emit();
+  }
+
   /** 退房或销毁时彻底抹除内存全部记录 */
   wipeAllMemory(): void {
     this.clearTypingTimers();
@@ -202,6 +231,8 @@ export class EphemeralImStore {
     this._selfId = "";
     this._peers = [];
     this._items = [];
+    this._nextImageViewId = 1;
+    this._pendingReadAckIds.clear();
     this._hasUnreadInStealth = false;
     this._scrollLinesFromBottom = 0;
     this.emit();
@@ -275,6 +306,9 @@ export class EphemeralImStore {
   addChatMessage(msg: ChatMessagePayload): void {
     this.clearPeerTyping(msg.fromNick);
     const isSelf = msg.fromId === this._selfId;
+    if (!isSelf) {
+      this._pendingReadAckIds.add(msg.id);
+    }
     this.pushItemInternal({
       kind: "chat",
       id: msg.id,
@@ -283,6 +317,8 @@ export class EphemeralImStore {
       toNick: msg.toNick,
       isSelf,
       text: msg.text,
+      images: this.assignImageViewIds(msg.images, msg.fromNick),
+      readBy: msg.readBy ? [...msg.readBy] : [],
       timestamp: msg.timestamp,
     });
     if (isSelf) {
@@ -291,6 +327,114 @@ export class EphemeralImStore {
       this._hasUnreadInStealth = true;
     }
     this.emit();
+  }
+
+  /**
+   * 若当前未开启老板键隐身（消息已在屏幕上展示），取出待发送已读回执的消息 ID 列表。
+   * 开启老板键期间返回空数组，确保对方看到的仍是「未读」，直到本人关闭老板键真正看到消息为止。
+   */
+  drainVisiblePendingReadAcks(): string[] {
+    if (this._stealthMode || !this._connected || this._pendingReadAckIds.size === 0) {
+      return [];
+    }
+    const ids = [...this._pendingReadAckIds];
+    this._pendingReadAckIds.clear();
+    return ids;
+  }
+
+  /** 应用服务端广播的已读状态变更 */
+  applyReadSync(readerNick: string, messageIds: readonly string[]): void {
+    if (!readerNick || messageIds.length === 0) return;
+    const idSet = new Set(messageIds);
+    let mutated = false;
+
+    for (let i = this._items.length - 1; i >= 0; i--) {
+      const item = this._items[i];
+      if (!item || item.kind !== "chat" || !idSet.has(item.id)) continue;
+      if (!item.readBy.includes(readerNick)) {
+        this._items[i] = {
+          ...item,
+          readBy: [...item.readBy, readerNick],
+        };
+        mutated = true;
+      }
+    }
+
+    if (mutated) {
+      this.emit();
+    }
+  }
+
+  /** 获取本人最近发出的 count 条消息的已读/未读人员明细 */
+  getRecentSelfReadReceipts(count = 5): {
+    snippet: string;
+    toNick?: string;
+    acked: string[];
+    pending: string[];
+  }[] {
+    const otherPeers = this._peers
+      .filter((p) => p.id !== this._selfId)
+      .map((p) => p.nickname);
+    const out: { snippet: string; toNick?: string; acked: string[]; pending: string[] }[] = [];
+
+    for (let i = this._items.length - 1; i >= 0 && out.length < count; i--) {
+      const item = this._items[i];
+      if (!item || item.kind !== "chat" || !item.isSelf) continue;
+
+      const rawLabel =
+        item.text.replace(/\s+/g, " ").trim() ||
+        (item.images && item.images.length > 0 ? `[Image #${item.images[0]!.viewId}]` : "[msg]");
+      const snippet = rawLabel.length > 24 ? `${rawLabel.slice(0, 21)}...` : rawLabel;
+      const acked = [...item.readBy];
+      const ackedLower = new Set(acked.map((n) => n.toLowerCase()));
+
+      const expectedTargets = item.toNick ? [item.toNick] : otherPeers;
+      const pending = expectedTargets.filter((n) => !ackedLower.has(n.toLowerCase()));
+      out.push({ snippet, toNick: item.toNick, acked, pending });
+    }
+
+    return out.reverse();
+  }
+
+  getImageByViewId(viewId?: number): StoredChatImage | undefined {
+    for (let i = this._items.length - 1; i >= 0; i--) {
+      const item = this._items[i];
+      if (!item || item.kind !== "chat" || !item.images || item.images.length === 0) {
+        continue;
+      }
+      if (viewId === undefined) {
+        return item.images[item.images.length - 1];
+      }
+      const match = item.images.find((img) => img.viewId === viewId);
+      if (match) return match;
+    }
+    return undefined;
+  }
+
+  listStoredImages(): StoredChatImage[] {
+    const out: StoredChatImage[] = [];
+    for (let i = this._items.length - 1; i >= 0; i--) {
+      const item = this._items[i];
+      if (item && item.kind === "chat" && item.images) {
+        for (let j = item.images.length - 1; j >= 0; j--) {
+          const img = item.images[j];
+          if (img) out.push(img);
+        }
+      }
+    }
+    return out;
+  }
+
+  private assignImageViewIds(
+    images: readonly ChatImageAttachment[] | undefined,
+    fromNick: string,
+  ): StoredChatImage[] | undefined {
+    if (!images || images.length === 0) return undefined;
+    return images.map((img) => ({
+      ...img,
+      viewId: this._nextImageViewId++,
+      fromNick,
+    }));
   }
 
   addSystemNotice(text: string, level: "info" | "warn" | "error" = "info"): void {
@@ -366,8 +510,12 @@ export class EphemeralImStore {
     const chatIds = new Set<string>();
     const fileIds = new Set<string>();
     for (const ref of targets) {
-      if (ref.kind === "chat") chatIds.add(ref.id);
-      else if (ref.kind === "file") fileIds.add(ref.id);
+      if (ref.kind === "chat") {
+        chatIds.add(ref.id);
+        this._pendingReadAckIds.delete(ref.id);
+      } else if (ref.kind === "file") {
+        fileIds.add(ref.id);
+      }
     }
 
     const beforeLen = this._items.length;

@@ -331,6 +331,143 @@ export function registerImCommands(pi: ExtensionAPI, controller: ImController): 
       ctx.ui.notify("Usage: /notify [stealth|preview|off|test]", "warning");
     },
   });
+
+  const clearHandler = async (args: string, ctx: ExtensionCommandContext) => {
+    const sub = args.trim().toLowerCase();
+    if (!sub) {
+      // 无痕清空本地聊天视口（不在主屏幕打印提示语，保持房间连接不断开）
+      controller.clearLocalFeed();
+      return;
+    }
+    if (sub === "all") {
+      try {
+        controller.clearRoomFeedForAll();
+      } catch (err) {
+        ctx.ui.notify(
+          `Clear failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+      return;
+    }
+    ctx.ui.notify("Usage: /clear [all]", "warning");
+  };
+
+  const clearCompletions = (prefix: string): AutocompleteItem[] | null => {
+    if (!controller.store.isHosting) return null;
+    const q = prefix.trim().toLowerCase();
+    if ("all".startsWith(q)) {
+      return [
+        {
+          value: "all",
+          label: "all",
+          description: "Host only: clear chat feed & history for everyone in the room",
+        },
+      ];
+    }
+    return null;
+  };
+
+  pi.registerCommand("clear", {
+    description: "Silently clear local chat feed while staying connected (host: /clear all)",
+    getArgumentCompletions: clearCompletions,
+    handler: clearHandler,
+  });
+  pi.registerCommand("mcp-clear", {
+    description: "Alias for /clear",
+    getArgumentCompletions: clearCompletions,
+    handler: clearHandler,
+  });
+
+  pi.registerCommand("img", {
+    description: "Send local image inline to room or @peer (usage: /img <image-path> [@peer])",
+    handler: async (args, ctx) => {
+      const parsed = parseSendFileArgs(args);
+      if (!parsed) {
+        ctx.ui.notify("Usage: /img <image-path> [@peer] (or just Cmd+V / Ctrl+V in input)", "warning");
+        return;
+      }
+      try {
+        await controller.sendInlineImageFile(ctx.cwd, parsed.filePath, parsed.toNick);
+      } catch (err) {
+        ctx.ui.notify(
+          `Image send failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+    },
+  });
+
+  pi.registerCommand("view", {
+    description: "Zoom inline image in macOS QuickLook with auto-wipe on close (usage: /view [id])",
+    getArgumentCompletions: (prefix): AutocompleteItem[] | null => {
+      const q = prefix.trim().replace(/^#/, "");
+      const images = controller.store.listStoredImages();
+      if (images.length === 0) return null;
+      const items = images
+        .filter((im) => String(im.viewId).startsWith(q))
+        .slice(0, 12)
+        .map((im) => {
+          const dims = im.widthPx && im.heightPx ? ` ${im.widthPx}×${im.heightPx}` : "";
+          return {
+            value: String(im.viewId),
+            label: `#${im.viewId}`,
+            description: `from ${im.fromNick}${dims}`,
+          };
+        });
+      return items.length > 0 ? items : null;
+    },
+    handler: async (args, ctx) => {
+      const raw = args.trim().replace(/^#/, "");
+      let targetId: number | undefined;
+      if (raw) {
+        const num = Number(raw);
+        if (!Number.isInteger(num) || num < 1) {
+          ctx.ui.notify("Usage: /view [image-number]", "warning");
+          return;
+        }
+        targetId = num;
+      }
+      try {
+        controller.previewImageInQuickLook(targetId);
+      } catch (err) {
+        ctx.ui.notify(
+          `Preview failed: ${err instanceof Error ? err.message : String(err)}`,
+          "error",
+        );
+      }
+    },
+  });
+
+  const readsHandler = async (_args: string, ctx: ExtensionCommandContext) => {
+    if (!controller.store.connected) {
+      ctx.ui.notify("No active MCP room connection", "warning");
+      return;
+    }
+    const receipts = controller.store.getRecentSelfReadReceipts(5);
+    if (receipts.length === 0) {
+      ctx.ui.notify("No recent outbound steps to inspect", "info");
+      return;
+    }
+    for (const r of receipts) {
+      const targetTag = r.toNick ? ` [-> ${r.toNick}]` : "";
+      const ackStr = r.acked.length > 0 ? `✓ ${r.acked.join(", ")}` : "✓ none";
+      const waitStr = r.pending.length > 0 ? ` · ○ ${r.pending.join(", ")}` : "";
+      controller.store.addSystemNotice(
+        `Step "${r.snippet}"${targetTag}: ${ackStr}${waitStr}`,
+        "info",
+      );
+    }
+  };
+
+  pi.registerCommand("reads", {
+    description: "Inspect who read or hasn't read your recent messages",
+    handler: readsHandler,
+  });
+  pi.registerCommand("mcp-reads", {
+    description: "Alias for /reads",
+    handler: readsHandler,
+  });
 }
 
 /**

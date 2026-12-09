@@ -9,6 +9,7 @@ import {
 } from "./crypto.js";
 import { RoomBroadcaster } from "./discovery.js";
 import {
+  type ChatImageAttachment,
   type ChatMessagePayload,
   DISCOVERY_PORT,
   type FileOfferPayload,
@@ -17,7 +18,9 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_TIMEOUT_MS,
   MAX_FILE_BYTES,
+  MAX_HISTORY_IMAGE_MESSAGES,
   MAX_HISTORY_MESSAGES,
+  MAX_IMAGES_PER_MESSAGE,
   PROTOCOL_VERSION,
   type PeerInfo,
   type RecallItemRef,
@@ -60,10 +63,12 @@ interface OwnershipMeta {
   ownerId: string;
   kind: "chat" | "file";
   toNick?: string;
+  readBy?: Set<string>;
 }
 
 const MAX_OWNERSHIP_ENTRIES = 1000;
 const MAX_RECALL_BATCH = 20;
+const MAX_READ_ACK_BATCH = 60;
 
 /**
  * 房主权威中转服务端：
@@ -375,7 +380,29 @@ export class RoomServer {
 
       case "CHAT_SEND": {
         const text = packet.text.trimEnd();
-        if (!text) return;
+        const validImages: ChatImageAttachment[] | undefined =
+          Array.isArray(packet.images) && packet.images.length > 0
+            ? packet.images
+                .slice(0, MAX_IMAGES_PER_MESSAGE)
+                .filter(
+                  (img) =>
+                    img &&
+                    typeof img.dataB64 === "string" &&
+                    img.dataB64.length > 0 &&
+                    typeof img.mimeType === "string" &&
+                    img.mimeType.startsWith("image/"),
+                )
+                .map((img) => ({
+                  mimeType: img.mimeType,
+                  dataB64: img.dataB64,
+                  widthPx: img.widthPx,
+                  heightPx: img.heightPx,
+                  fileName: img.fileName ? sanitizeFileName(img.fileName) : undefined,
+                }))
+            : undefined;
+
+        const hasImages = Boolean(validImages && validImages.length > 0);
+        if (!text && !hasImages) return;
 
         if (packet.toNick) {
           const target = this.findPeerByNick(packet.toNick);
@@ -394,6 +421,7 @@ export class RoomServer {
             fromNick: sender.nickname,
             toNick: target.nickname,
             text,
+            ...(hasImages ? { images: validImages } : {}),
             timestamp: Date.now(),
           };
           // 私聊绝不写入群聊环形历史，仅精确投递收发双方
@@ -401,6 +429,7 @@ export class RoomServer {
             ownerId: sender.id,
             kind: "chat",
             toNick: target.nickname,
+            readBy: new Set(),
           });
           this.sendToPeer(target, { type: "CHAT_MSG", message: dmPayload });
           if (target.id !== sender.id) {
@@ -415,16 +444,20 @@ export class RoomServer {
           fromId: sender.id,
           fromNick: sender.nickname,
           text,
+          ...(hasImages ? { images: validImages } : {}),
+          readBy: [],
           timestamp: Date.now(),
         };
         this.recordOwnership(msgPayload.id, {
           ownerId: sender.id,
           kind: "chat",
+          readBy: new Set(),
         });
         this.history.push(msgPayload);
         if (this.history.length > MAX_HISTORY_MESSAGES) {
           this.history.shift();
         }
+        this.pruneExcessHistoryImages();
         this.broadcastPacket({ type: "CHAT_MSG", message: msgPayload });
         break;
       }
@@ -589,8 +622,95 @@ export class RoomServer {
         break;
       }
 
+      case "ROOM_CLEAR": {
+        if (!sender.isHost) {
+          this.sendToPeer(sender, {
+            type: "ERROR",
+            code: "FORBIDDEN",
+            message: "Only room host can clear room-wide history",
+          });
+          return;
+        }
+        this.history.length = 0;
+        this.ownership.clear();
+        this.broadcastPacket({ type: "ROOM_CLEAR" });
+        break;
+      }
+
+      case "READ_ACK": {
+        if (!Array.isArray(packet.messageIds) || packet.messageIds.length === 0) return;
+        const groupAcked: string[] = [];
+        const directAckedByOwner = new Map<string, string[]>();
+
+        for (const rawId of packet.messageIds.slice(0, MAX_READ_ACK_BATCH)) {
+          if (typeof rawId !== "string" || !rawId) continue;
+          const meta = this.ownership.get(`chat:${rawId}`);
+          if (!meta || meta.kind !== "chat" || meta.ownerId === sender.id) {
+            continue;
+          }
+          // 私聊消息仅目标接收人本人有权产生已读回执
+          if (meta.toNick && meta.toNick.toLowerCase() !== sender.nickname.toLowerCase()) {
+            continue;
+          }
+          meta.readBy ??= new Set();
+          if (meta.readBy.has(sender.nickname)) {
+            continue;
+          }
+          meta.readBy.add(sender.nickname);
+
+          if (!meta.toNick) {
+            const histEntry = this.history.find((m) => m.id === rawId);
+            if (histEntry) {
+              histEntry.readBy = [...meta.readBy];
+            }
+            groupAcked.push(rawId);
+          } else {
+            const list = directAckedByOwner.get(meta.ownerId) ?? [];
+            list.push(rawId);
+            directAckedByOwner.set(meta.ownerId, list);
+          }
+        }
+
+        if (groupAcked.length > 0) {
+          this.broadcastPacket({
+            type: "READ_SYNC",
+            readerNick: sender.nickname,
+            messageIds: groupAcked,
+          });
+        }
+
+        for (const [ownerId, ids] of directAckedByOwner) {
+          const ownerPeer = this.peers.get(ownerId);
+          if (ownerPeer) {
+            this.sendToPeer(ownerPeer, {
+              type: "READ_SYNC",
+              readerNick: sender.nickname,
+              messageIds: ids,
+            });
+          }
+        }
+        break;
+      }
+
       default:
         break;
+    }
+  }
+
+  private pruneExcessHistoryImages(): void {
+    let imageMsgCount = 0;
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const entry = this.history[i];
+      if (entry?.images && entry.images.length > 0) {
+        imageMsgCount++;
+        if (imageMsgCount > MAX_HISTORY_IMAGE_MESSAGES) {
+          this.history[i] = {
+            ...entry,
+            text: entry.text || "[archived inline image]",
+            images: undefined,
+          };
+        }
+      }
     }
   }
 

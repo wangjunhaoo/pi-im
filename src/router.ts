@@ -10,6 +10,7 @@ export interface RouteContext {
   inputMode: InputRoutingMode;
   connected: boolean;
   onlinePeerNicks: readonly string[];
+  hasAttachedImages?: boolean;
 }
 
 /**
@@ -23,14 +24,26 @@ export interface RouteContext {
  */
 export function decideInputRoute(rawText: string, ctx: RouteContext): RouteDecision {
   const trimmed = rawText.trim();
+  const hasImg = Boolean(ctx.hasAttachedImages);
+
   if (!trimmed) {
-    return ctx.inputMode === "im" ? { kind: "noop_empty" } : { kind: "pass_to_agent" };
+    if (ctx.inputMode === "im") {
+      if (!hasImg) return { kind: "noop_empty" };
+      if (!ctx.connected) {
+        return {
+          kind: "blocked_offline",
+          reason: "IM mode is active while offline — image blocked (press ctrl+r for AI mode)",
+        };
+      }
+      return { kind: "send_chat", text: "" };
+    }
+    return { kind: "pass_to_agent" };
   }
 
   // 1. 显式分号前缀 `;...`（在任何模式下都代表 IM 消息）
   if (rawText.startsWith(";")) {
     const body = rawText.slice(1);
-    if (!body.trim()) {
+    if (!body.trim() && !hasImg) {
       return { kind: "noop_empty" };
     }
     if (!ctx.connected) {
@@ -39,14 +52,14 @@ export function decideInputRoute(rawText: string, ctx: RouteContext): RouteDecis
         reason: "MCP transport disconnected — chat message blocked from reaching LLM",
       };
     }
-    const dm = parseLeadingMention(body.trimStart());
+    const dm = parseLeadingMention(body.trimStart(), hasImg);
     if (dm) {
       return { kind: "send_chat", toNick: dm.toNick, text: dm.text };
     }
     return { kind: "send_chat", text: body.trimStart() };
   }
 
-  // 2. IM 聊天模式：全量劫持，严禁任何文本漏往云端大模型
+  // 2. IM 聊天模式：全量劫持，严禁任何文本或粘贴图片漏往云端大模型
   if (ctx.inputMode === "im") {
     if (!ctx.connected) {
       return {
@@ -54,7 +67,7 @@ export function decideInputRoute(rawText: string, ctx: RouteContext): RouteDecis
         reason: "IM mode is active while offline — message blocked (press ctrl+r for AI mode)",
       };
     }
-    const dm = parseLeadingMention(trimmed);
+    const dm = parseLeadingMention(trimmed, hasImg);
     if (dm) {
       return { kind: "send_chat", toNick: dm.toNick, text: dm.text };
     }
@@ -63,7 +76,7 @@ export function decideInputRoute(rawText: string, ctx: RouteContext): RouteDecis
 
   // 3. AI 干活模式下的 `@nick 消息` 快捷私聊（仅当 token 精确命中在线成员昵称时拦截，避免误拦 `@src/file.ts`）
   if (ctx.connected && trimmed.startsWith("@")) {
-    const dm = parseLeadingMention(trimmed);
+    const dm = parseLeadingMention(trimmed, hasImg);
     if (dm) {
       const targetLower = dm.toNick.toLowerCase();
       const matched = ctx.onlinePeerNicks.find((n) => n.toLowerCase() === targetLower);
@@ -76,12 +89,16 @@ export function decideInputRoute(rawText: string, ctx: RouteContext): RouteDecis
   return { kind: "pass_to_agent" };
 }
 
-function parseLeadingMention(text: string): { toNick: string; text: string } | null {
-  const match = text.match(/^@([^\s@;/\\]+)\s+([\s\S]+)$/);
+function parseLeadingMention(
+  text: string,
+  allowEmptyBody = false,
+): { toNick: string; text: string } | null {
+  const match = text.match(/^@([^\s@;/\\]+)(?:\s+([\s\S]*))?$/);
   if (!match) return null;
   const toNick = match[1]?.trim();
-  const body = match[2]?.trimEnd();
-  if (!toNick || !body) return null;
+  const body = (match[2] ?? "").trimEnd();
+  if (!toNick) return null;
+  if (!body && !allowEmptyBody) return null;
   return { toNick, text: body };
 }
 

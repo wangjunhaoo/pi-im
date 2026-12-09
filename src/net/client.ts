@@ -20,6 +20,7 @@ import {
   deriveDirectionalSessionKeys,
 } from "./crypto.js";
 import {
+  type ChatImageAttachment,
   type ChatMessagePayload,
   FILE_CHUNK_BYTES,
   type FileOfferPayload,
@@ -56,6 +57,8 @@ export interface RoomClientEvents {
   onFileSaved?: (transferId: string, savedPath: string, fileSize: number) => void;
   onFileError?: (transferId: string, reason: string) => void;
   onRecalled?: (targets: RecallItemRef[]) => void;
+  onReadSync?: (readerNick: string, messageIds: string[]) => void;
+  onRoomCleared?: () => void;
   onError?: (code: string, message: string) => void;
   onDisconnect?: (reason: string) => void;
 }
@@ -310,7 +313,7 @@ export class RoomClient {
     });
   }
 
-  sendChat(text: string, toNick?: string): void {
+  sendChat(text: string, toNick?: string, images?: ChatImageAttachment[]): void {
     if (!this._connected) {
       throw new Error("Not connected to any room");
     }
@@ -318,6 +321,7 @@ export class RoomClient {
       type: "CHAT_SEND",
       text,
       toNick: toNick?.trim() || undefined,
+      ...(images && images.length > 0 ? { images } : {}),
     });
   }
 
@@ -348,6 +352,21 @@ export class RoomClient {
     this.sendRawPacket({
       type: "RECALL_REQ",
       targets,
+    });
+  }
+
+  requestRoomClear(): void {
+    if (!this._connected) {
+      throw new Error("Not connected to any room");
+    }
+    this.sendRawPacket({ type: "ROOM_CLEAR" });
+  }
+
+  sendReadAck(messageIds: string[]): void {
+    if (!this._connected || messageIds.length === 0) return;
+    this.sendRawPacket({
+      type: "READ_ACK",
+      messageIds,
     });
   }
 
@@ -524,6 +543,16 @@ export class RoomClient {
           }
         }
         this.events.onRecalled?.(packet.targets);
+        break;
+      }
+
+      case "ROOM_CLEAR": {
+        this.events.onRoomCleared?.();
+        break;
+      }
+
+      case "READ_SYNC": {
+        this.events.onReadSync?.(packet.readerNick, packet.messageIds);
         break;
       }
 
